@@ -14,12 +14,14 @@ const clientListTools = vi.fn().mockResolvedValue({
 		{ name: 'subtract', description: '', inputSchema: { type: 'object' } },
 	],
 });
+const clientRequest = vi.fn();
 const clientCallTool = vi.fn().mockResolvedValue({ content: [] });
 const clientClose = vi.fn().mockResolvedValue(undefined);
 
 class FakeClient {
 	connect = clientConnect;
 	listTools = clientListTools;
+	request = clientRequest;
 	callTool = clientCallTool;
 	close = clientClose;
 }
@@ -53,7 +55,8 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', async (importOrigi
 	}),
 }));
 
-vi.mock('@modelcontextprotocol/sdk/types.js', () => ({
+vi.mock('@modelcontextprotocol/sdk/types.js', async (importOriginal) => ({
+	...(await importOriginal()),
 	CallToolResultSchema: {},
 }));
 
@@ -605,6 +608,116 @@ describe('McpConnection — tool filtering', () => {
 		const excludeTools = await excludeConn.listTools();
 
 		expect(excludeTools.map((tool) => tool.name)).toEqual(['s2_echo', 's2_add', 's2_subtract']);
+	});
+});
+
+describe('McpConnection — tool pagination', () => {
+	const tool = (name: string) => ({ name, inputSchema: { type: 'object' } });
+	const page = (names: string[], nextCursor?: string) => ({
+		tools: names.map(tool),
+		nextCursor,
+	});
+	const connect = async (config: Partial<ConstructorParameters<typeof McpConnection>[0]> = {}) => {
+		const conn = new McpConnection({ name: 's1', url: 'https://example.test/mcp', ...config });
+		await conn.connect();
+		return conn;
+	};
+
+	beforeEach(() => {
+		clientConnect.mockReset().mockResolvedValue(undefined);
+		clientListTools.mockReset();
+		clientRequest.mockReset();
+	});
+
+	it.each([
+		{ cursors: ['page:+/2=', 'page: 3'], intermediate: ['add'] },
+		{ cursors: ['', '0'], intermediate: [] },
+		{ cursors: ['same', 'same'], intermediate: ['add'] },
+	])('registers the full catalog for cursors $cursors', async ({ cursors, intermediate }) => {
+		clientListTools.mockResolvedValueOnce(page(['echo'], cursors[0]));
+		clientRequest
+			.mockResolvedValueOnce(page(intermediate, cursors[1]))
+			.mockResolvedValueOnce(page(['subtract']));
+		const conn = await connect();
+
+		const tools = await conn.listTools();
+
+		expect(tools.map(({ name }) => name)).toEqual([
+			's1_echo',
+			...intermediate.map((name) => `s1_${name}`),
+			's1_subtract',
+		]);
+		expect(clientRequest.mock.calls.map(([request]) => request)).toEqual(
+			cursors.map((cursor) => ({ method: 'tools/list', params: { cursor } })),
+		);
+	});
+
+	it('returns an empty catalog when there is no continuation', async () => {
+		clientListTools.mockResolvedValueOnce({ tools: [] });
+		const conn = await connect();
+
+		expect(await conn.listTools()).toEqual([]);
+		expect(clientRequest).not.toHaveBeenCalled();
+	});
+
+	it('configures tools after fetching all pages', async () => {
+		clientListTools.mockResolvedValueOnce(page(['echo'], 'next'));
+		clientRequest.mockResolvedValueOnce(page(['add']));
+		const configureTools = vi.fn().mockReturnValue({
+			toolFilter: { mode: 'allow', tools: ['add'] },
+			requireApproval: ['add'],
+		});
+		const conn = await connect({ configureTools });
+
+		const tools = await conn.listTools();
+
+		expect(configureTools).toHaveBeenCalledExactlyOnceWith([{ name: 'echo' }, { name: 'add' }]);
+		expect(tools.map(({ name }) => name)).toEqual(['s1_add']);
+		expect(tools[0]?.suspendSchema).toBeDefined();
+	});
+
+	it('accepts a catalog that ends on the last allowed page', async () => {
+		const middlePage = page([], 'next');
+		clientListTools.mockResolvedValueOnce(page(['echo'], 'next'));
+		let remainingMiddlePages = 998;
+		clientRequest.mockImplementation(async () =>
+			remainingMiddlePages-- > 0 ? middlePage : page(['add']),
+		);
+		const conn = await connect();
+
+		expect((await conn.listTools()).map(({ name }) => name)).toEqual(['s1_echo', 's1_add']);
+		expect(clientRequest).toHaveBeenCalledTimes(999);
+	});
+
+	it('rejects a catalog that exceeds the page limit', async () => {
+		const endlessPage = page([], 'next');
+		clientListTools.mockResolvedValueOnce(endlessPage);
+		clientRequest.mockResolvedValue(endlessPage);
+		const conn = await connect();
+
+		await expect(conn.listTools()).rejects.toThrow('MCP tool discovery exceeded 1000 pages');
+		expect(clientRequest).toHaveBeenCalledTimes(999);
+	});
+
+	it('records a later page error and retries discovery without caching partial tools', async () => {
+		clientListTools
+			.mockResolvedValueOnce(page(['echo'], 'next'))
+			.mockResolvedValueOnce(page(['echo'], 'next'));
+		clientRequest
+			.mockRejectedValueOnce(new Error('page failed'))
+			.mockResolvedValueOnce(page(['add']));
+		const client = new McpClient([{ name: 's1', url: 'https://example.test/mcp' }]);
+
+		try {
+			expect(await client.listTools()).toEqual([]);
+			expect(client.getConnectionFailures()).toEqual([{ server: 's1', error: 'page failed' }]);
+			const tools = await client.listTools();
+			expect(tools.map(({ name }) => name)).toEqual(['s1_echo', 's1_add']);
+			expect(await client.listTools()).toBe(tools);
+			expect(clientListTools).toHaveBeenCalledTimes(2);
+		} finally {
+			await client.close();
+		}
 	});
 });
 

@@ -15,6 +15,8 @@ import type { BuiltTool } from '../../types/sdk/tool';
 /** The raw result returned by an MCP tool call. */
 export type McpCallToolResult = CallToolResult;
 
+const MAX_TOOL_LIST_PAGES = 1000;
+
 /**
  * Import the @modelcontextprotocol/sdk client subpaths. Every SDK type used in
  * this file is derived from this function's inferred return type. That keeps a
@@ -31,7 +33,7 @@ async function importMcpSdk() {
 		{ SSEClientTransport },
 		{ StdioClientTransport },
 		{ StreamableHTTPClientTransport, StreamableHTTPError },
-		{ CallToolResultSchema },
+		{ CallToolResultSchema, ListToolsResultSchema },
 	] = await Promise.all([
 		import('@modelcontextprotocol/sdk/client/index.js'),
 		import('@modelcontextprotocol/sdk/client/sse.js'),
@@ -46,6 +48,7 @@ async function importMcpSdk() {
 		StreamableHTTPClientTransport,
 		StreamableHTTPError,
 		CallToolResultSchema,
+		ListToolsResultSchema,
 	};
 }
 
@@ -208,9 +211,24 @@ export class McpConnection {
 
 	/** List tools from the server, resolving them into BuiltTool instances with prefixed names. */
 	async listTools(): Promise<BuiltTool[]> {
-		if (!this.client) throw new Error('MCP client not initialized; connect() must be called first');
-		const result = await this.client.listTools();
-		const descriptors: McpToolDescriptor[] = result.tools.map((tool) => ({
+		const client = this.client;
+		if (!client) throw new Error('MCP client not initialized; connect() must be called first');
+		let page = await client.listTools();
+		const rawTools = [...page.tools];
+		const { ListToolsResultSchema } = await loadMcpSdk();
+		for (let pageCount = 1; page.nextCursor !== undefined; pageCount++) {
+			if (pageCount >= MAX_TOOL_LIST_PAGES) {
+				throw new Error(`MCP tool discovery exceeded ${MAX_TOOL_LIST_PAGES} pages`);
+			}
+			// SDK 1.x listTools replaces its tool metadata cache on each call.
+			// Use a protocol request to keep the first page's metadata.
+			page = await client.request(
+				{ method: 'tools/list', params: { cursor: page.nextCursor } },
+				ListToolsResultSchema,
+			);
+			for (const tool of page.tools) rawTools.push(tool);
+		}
+		const descriptors: McpToolDescriptor[] = rawTools.map((tool) => ({
 			name: tool.name,
 			...(tool.annotations ? { annotations: tool.annotations } : {}),
 		}));
@@ -218,7 +236,7 @@ export class McpConnection {
 		const toolFilter = configured?.toolFilter ?? this.config.toolFilter;
 		const requireApproval = configured?.requireApproval ?? this.config.requireApproval;
 		const resolver = new McpToolResolver();
-		const filteredRawTools = applyToolFilter(result.tools, toolFilter);
+		const filteredRawTools = applyToolFilter(rawTools, toolFilter);
 		const tools = resolver.resolve(this, filteredRawTools);
 		return tools.map((t) =>
 			t.suspendSchema || !this.shouldRequireToolApproval(t, requireApproval)
